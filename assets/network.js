@@ -43,16 +43,17 @@
     return node => { const t = scale(node.values[column], r); return t === null ? 8 : MIN_SIZE + t * (MAX_SIZE - MIN_SIZE); };
   }
 
-  // ── 節點不重疊：開頁時把太近的節點推開一次，之後位置固定 ──
-  function spreadNodes(list) {
-    const minDistance = MAX_SIZE * 2 + NODE_GAP;
-    const points = list.map(n => ({ x: n.x, y: n.y }));
+  // ── 節點不重疊（支援分群感知：不同群之間的排斥間距更大） ──
+  function spreadNodes(points, groups = null) {
+    const sameGroupDist = MAX_SIZE * 1.4 + NODE_GAP;
+    const diffGroupDist = MAX_SIZE * 2.8 + NODE_GAP * 4;
     for (let round = 0; round < 500; round++) {
       let moved = false;
       for (let i = 0; i < points.length; i++) {
         for (let j = i + 1; j < points.length; j++) {
           let dx = points[j].x - points[i].x, dy = points[j].y - points[i].y;
           let distance = Math.hypot(dx, dy);
+          const minDistance = (groups && groups[i] !== groups[j]) ? diffGroupDist : sameGroupDist;
           if (distance >= minDistance) continue;
           if (distance < 0.01) { dx = Math.cos(i + j); dy = Math.sin(i + j); distance = 1; }
           const push = (minDistance - distance) / 2 + 0.5;
@@ -65,6 +66,56 @@
       if (!moved) break;
     }
     return points;
+  }
+
+  // ── 【功能 3】依選擇的分群演算法自動計算各群重心並重新排版 ──
+  function computeClusterPositions(colorColumn) {
+    // 未選取分群（「不上色」）時，使用原始 Kamada-Kawai 座標並推開重疊
+    if (!colorColumn || !data.categoryOrder[colorColumn]) {
+      return spreadNodes(data.nodes.map(n => ({ x: n.x, y: n.y })));
+    }
+
+    const groups = data.nodes.map(n => n.values[colorColumn] || MISSING);
+    const categories = data.categoryOrder[colorColumn];
+    const k = categories.length;
+
+    // 依群數動態調整群島大圓半徑，群數越多半徑越大，確保留白充足
+    const ringRadius = k <= 1 ? 0 : Math.max(420, k * 115);
+
+    // 1. 將各群目標中心均勻安排在圓周上（若只有 2 群則左右對稱排開）
+    const targetCenters = {};
+    categories.forEach((cat, idx) => {
+      const angle = k === 2 ? (idx * Math.PI) : (-Math.PI / 2 + (2 * Math.PI * idx) / k);
+      targetCenters[cat] = {
+        x: Math.cos(angle) * ringRadius,
+        y: Math.sin(angle) * ringRadius
+      };
+    });
+
+    // 2. 計算各群節點在原始拓撲中的重心，保留群內相對位置並往目標群中心聚攏
+    const rawSums = {};
+    data.nodes.forEach((n, i) => {
+      const g = groups[i];
+      if (!rawSums[g]) rawSums[g] = { x: 0, y: 0, count: 0 };
+      rawSums[g].x += n.x;
+      rawSums[g].y += n.y;
+      rawSums[g].count += 1;
+    });
+
+    const points = data.nodes.map((n, i) => {
+      const g = groups[i];
+      const tc = targetCenters[g] || { x: 0, y: 0 };
+      const rc = rawSums[g];
+      const avgX = rc.x / rc.count;
+      const avgY = rc.y / rc.count;
+      // 適度收斂群內散布半徑（0.45），讓同一群更緊密成團
+      const localX = (n.x - avgX) * 0.45;
+      const localY = (n.y - avgY) * 0.45;
+      return { x: tc.x + localX, y: tc.y + localY };
+    });
+
+    // 3. 執行分群感知防重疊（同群緊湊、異群拉開間距）
+    return spreadNodes(points, groups);
   }
 
   function categoryColors(column) {
@@ -151,8 +202,13 @@
     })));
   }
 
-  const positions = spreadNodes(data.nodes);
-  const nodes = new vis.DataSet(data.nodes.map((n, i) => ({ id: n.id, label: n.label, x: positions[i].x, y: positions[i].y, hidden: false })));
+  let currentLayoutColor = undefined;
+  const initialPositions = computeClusterPositions(defaultColor);
+  currentLayoutColor = defaultColor;
+
+  const nodes = new vis.DataSet(data.nodes.map((n, i) => ({
+    id: n.id, label: n.label, x: initialPositions[i].x, y: initialPositions[i].y, hidden: false
+  })));
   const edges = new vis.DataSet(data.edges.map(e => ({ ...e, hidden: false })));
   const network = new vis.Network(document.getElementById('network'), { nodes, edges }, {
     autoResize: true,
@@ -165,11 +221,29 @@
   function refresh() {
     const sizeColumn = sizeSelect.value, colorColumn = colorSelect.value;
     const sizeOf = sizeFunction(sizeColumn), colorOf = colorFunction(colorColumn);
-    nodes.update(data.nodes.map(n => {
+    const layoutChanged = (colorColumn !== currentLayoutColor);
+    const positions = layoutChanged ? computeClusterPositions(colorColumn) : null;
+
+    nodes.update(data.nodes.map((n, i) => {
       const c = colorOf(n);
-      return { id: n.id, size: sizeOf(n), title: tooltip(n, sizeColumn, colorColumn),
-               color: { background: c, border: '#5b6b7c', highlight: { background: '#dd9858', border: '#af6826' }, hover: { background: c, border: '#263445' } } };
+      const updateObj = {
+        id: n.id,
+        size: sizeOf(n),
+        title: tooltip(n, sizeColumn, colorColumn),
+        color: { background: c, border: '#5b6b7c', highlight: { background: '#dd9858', border: '#af6826' }, hover: { background: c, border: '#263445' } }
+      };
+      if (positions) {
+        updateObj.x = positions[i].x;
+        updateObj.y = positions[i].y;
+      }
+      return updateObj;
     }));
+
+    if (layoutChanged) {
+      currentLayoutColor = colorColumn;
+      network.fit({ animation: { duration: 400, easingFunction: 'easeInOutQuad' } });
+    }
+
     viewTitle.textContent = '大小：' + (sizeColumn || '固定') + '｜顏色：' + (colorColumn || '不上色');
     renderLegend(sizeColumn, colorColumn);
   }
